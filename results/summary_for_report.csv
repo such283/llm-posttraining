@@ -1,0 +1,24 @@
+stage,model,condition,metric,value,unit,evidence,source
+ifeval,base,raw,prompt_level_strict_accuracy,29.02,percent,saved_json,results/eval_sft_vllm/summary.json
+ifeval,base,chat,prompt_level_strict_accuracy,37.52,percent,saved_json,results/eval_sft_vllm/summary.json
+ifeval,sft,raw,prompt_level_strict_accuracy,29.21,percent,saved_json,results/eval_sft_vllm/summary.json
+ifeval,sft,chat,prompt_level_strict_accuracy,30.87,percent,saved_json,results/eval_sft_vllm/summary.json
+ifeval,dpo,raw,prompt_level_strict_accuracy,34.20,percent,terminal_log,experiment terminal log: DPO lm-eval vLLM 2026-11-23
+ifeval,dpo,chat,prompt_level_strict_accuracy,33.27,percent,terminal_log,experiment terminal log: DPO lm-eval vLLM 2026-11-23
+ifeval_quantized,dpo_bf16,chat,prompt_level_strict_accuracy,33.27,percent,terminal_log,experiment terminal log: DPO chat 2026-11-23
+ifeval_quantized,gptq_generic,chat,prompt_level_strict_accuracy,,percent,not_independently_recovered,results/raw/harness/quantized/gptq_generic/chat/
+ifeval_quantized,gptq_chat,chat,prompt_level_strict_accuracy,29.94,percent,terminal_log,experiment terminal log: GPTQ chat 2026-11-23
+ifeval_quantized,awq_generic,chat,prompt_level_strict_accuracy,32.90,percent,terminal_log,experiment terminal log: AWQ generic 2026-11-23
+ifeval_quantized,awq_chat,chat,prompt_level_strict_accuracy,,percent,not_independently_recovered,results/raw/harness/quantized/awq_chat/chat/
+throughput,dpo_merged,64_prompts_256in_128out,requests_per_second,10.012041471362128,requests/s,saved_json,results/throughput/dpo_merged.json
+throughput,dpo_merged,64_prompts_256in_128out,total_tokens_per_second,3844.623925003057,tokens/s,saved_json,results/throughput/dpo_merged.json
+throughput,dpo_merged,64_prompts_256in_128out,output_tokens_per_second,1281.541,tokens/s,derived_from_elapsed_time,results/throughput/dpo_merged.json
+throughput,gptq_generic,64_prompts_256in_128out,requests_per_second,16.62362324901928,requests/s,saved_json,results/throughput/gptq_generic.json
+throughput,gptq_generic,64_prompts_256in_128out,total_tokens_per_second,6383.471327623403,tokens/s,saved_json,results/throughput/gptq_generic.json
+throughput,gptq_generic,64_prompts_256in_128out,output_tokens_per_second,2127.824,tokens/s,derived_from_elapsed_time,results/throughput/gptq_generic.json
+throughput,awq_generic,64_prompts_256in_128out,requests_per_second,16.604765036780915,requests/s,saved_json,results/throughput/awq_generic.json
+throughput,awq_generic,64_prompts_256in_128out,total_tokens_per_second,6376.229774123871,tokens/s,saved_json,results/throughput/awq_generic.json
+throughput,awq_generic,64_prompts_256in_128out,output_tokens_per_second,2125.410,tokens/s,derived_from_elapsed_time,results/throughput/awq_generic.json
+quantization,gptq_generic,wikitext_2,bf16_prequant_saved_size,14.19,GB,terminal_log,experiment terminal log: GPTQ generic quantizer 2026-11-23
+quantization,gptq_generic,wikitext_2,int4_saved_size,5.19,GB,terminal_log,experiment terminal log: GPTQ generic quantizer 2026-11-23
+quantization,gptq_generic,wikitext_2,saved_size_reduction,63.40,percent,terminal_log,experiment terminal log: GPTQ generic quantizer 2026-11-23

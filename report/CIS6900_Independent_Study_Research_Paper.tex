@@ -1,0 +1,725 @@
+\documentclass[conference,10pt]{IEEEtran}
+% ============================================================================
+% IEEE-style independent-study research paper. One self-contained .tex file.
+% Overleaf: choose pdfLaTeX. No external figures or BibTeX database required.
+% ============================================================================
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{newtxtext,newtxmath}
+\usepackage{microtype}
+\usepackage{amsmath}
+\usepackage{graphicx}
+\usepackage{booktabs,tabularx,array}
+\usepackage{enumitem}
+\usepackage{xcolor}
+\usepackage[hypertexnames=false]{hyperref}
+\usepackage{url}
+\usepackage{listings}
+\usepackage{pgfplots}
+\usepackage{float}
+\pgfplotsset{compat=1.18}
+\definecolor{accent}{HTML}{0A6271}
+\definecolor{rulegray}{HTML}{D9E0E4}
+\definecolor{barblue}{HTML}{415D87}
+\definecolor{barteal}{HTML}{0E8D91}
+\definecolor{shade}{HTML}{F4F7F9}
+\hypersetup{colorlinks=true, linkcolor=accent, citecolor=accent, urlcolor=accent,
+  pdftitle={Post-Training and INT4 Quantization of Qwen2.5-7B},
+  pdfauthor={Supradeep Chitumalla}}
+\setlength{\emergencystretch}{1.2em}
+\renewcommand{\arraystretch}{1.11}
+\setlist[itemize]{leftmargin=1.2em,nosep}
+\setlist[enumerate]{leftmargin=1.3em,itemsep=2pt,topsep=2pt}
+\lstdefinestyle{terminal}{
+ basicstyle=\ttfamily\scriptsize, backgroundcolor=\color{shade},
+ frame=single, rulecolor=\color{rulegray},
+ breaklines=true, breakatwhitespace=true, columns=fullflexible,
+ showstringspaces=false, xleftmargin=3pt,xrightmargin=3pt,
+ framexleftmargin=3pt,framexrightmargin=3pt,
+ aboveskip=4pt,belowskip=4pt
+}
+\lstset{style=terminal}
+\newcommand{\pct}{\%}
+\newcommand{\pp}{\,pp}
+% Unverified cells: replace dashes ONLY after reading the original harness JSONs.
+\newcommand{\GPTQGenericStrict}{---}
+\newcommand{\AWQChatStrict}{---}
+\newcommand{\repo}{\url{https://github.com/such283/llm-posttraining}}
+\title{Post-Training and Weight-Only INT4 Quantization of Qwen2.5-7B:\\
+An Empirical Study of Instruction Following and Inference Throughput}
+\author{\IEEEauthorblockN{Supradeep Chitumalla}
+\IEEEauthorblockA{M.S. Computer Science, University of South Florida\\
+CIS 6900 Independent Study, Fall 2026\\
+Faculty Advisor: Dr. Guangjing Wang\\
+\url{https://github.com/such283/llm-posttraining}}}
+\begin{document}
+\maketitle
+\begin{abstract}
+This independent study examines a reproducible pipeline that combines QLoRA-based
+supervised fine-tuning (SFT), direct preference optimization (DPO), post-training
+four-bit weight quantization, and vLLM inference. Starting from Qwen2.5-7B,
+we trained successive SFT and DPO adapters and quantized the merged DPO policy
+with GPTQ and AWQ using two calibration distributions each. Across 541 IFEval
+prompts, DPO improved prompt-level strict accuracy relative to SFT by 4.99
+percentage points under raw prompting and 2.40 points under chat templating.
+However, the base checkpoint retained the highest chat-templated score
+(37.52\%), demonstrating that the gain was not universal. GPTQ reduced saved
+weight size from 14.19 GB to 5.19 GB (63.40\%). In one 64-request synthetic
+vLLM workload, generic-calibrated GPTQ and AWQ each achieved approximately
+1.66$\times$ the total token throughput of the BF16 DPO checkpoint.
+We distinguish these completed measurements from unrun knowledge benchmarks,
+latency and concurrency sweeps, and a systems kernel extension. The report also
+documents engineering lessons, threats to validity, and reproducibility constraints.
+\end{abstract}
+\begin{IEEEkeywords}
+large language models, QLoRA, supervised fine-tuning, DPO, GPTQ, AWQ,
+IFEval, vLLM, inference optimization
+\end{IEEEkeywords}
+
+\section{Introduction}
+Modern language-model deployment involves two related problems: adapting a
+pretrained model to follow instructions and serving that adapted model within
+memory and latency constraints. Supervised fine-tuning teaches the model from
+desired responses; preference optimization distinguishes preferred responses from
+less suitable ones. Both can improve specific behaviors without guaranteeing
+improvement on every downstream task \cite{instructgpt,dpo}.
+
+Quantization addresses a different bottleneck. By storing many weights at four
+bits instead of BF16, a model can use less GPU memory and potentially achieve
+higher throughput. That potential depends on the inference workload, kernel
+implementation, calibration distribution, and the overhead of dequantization
+\cite{gptq,awq,pagedattention}.
+
+This study connects those stages in a reproducible pipeline rather than treating
+training and inference independently. The contribution is an empirical case study,
+not a newly proposed training or quantization algorithm. The report separates
+\emph{observed outcomes}, \emph{interpretive limits}, and \emph{work not performed}. It follows the revised
+semester plan while reporting deviations candidly. The implementation and
+compact experiment artifacts are maintained in the project repository
+\cite{repo}.
+
+\subsection{Research questions}
+\begin{description}[style=nextline,leftmargin=1.2em,itemsep=5pt]
+\item[\textbf{RQ1 --- Post-training trade-off.}] How do SFT and DPO change
+instruction-following relative to the base model, and can any regression in
+general knowledge be detected?
+\item[\textbf{RQ2 --- Quantization and calibration.}] How much instruction-following
+quality survives weight-only INT4 compression, and how do GPTQ, AWQ, WikiText-2
+calibration, and chat calibration compare?
+\item[\textbf{RQ3 --- Inference efficiency.}] How does INT4 throughput compare with
+BF16 under vLLM, and is there a batch-size or concurrency crossover?
+\end{description}
+RQ1 is addressed on IFEval but not on the planned knowledge benchmarks. RQ2
+includes all four completed quantization jobs and a partially reconstructed
+quality table. RQ3 has a preliminary throughput comparison, but not a crossover
+measurement.
+
+\section{Background and Related Work}
+\textbf{Parameter-efficient fine-tuning.}
+LoRA adapts a weight matrix $W\in\mathbb{R}^{d\times k}$ with a low-rank update
+$\Delta W=BA$, where $A\in\mathbb{R}^{r\times k}$ and
+$B\in\mathbb{R}^{d\times r}$, allowing the original weights to remain frozen
+\cite{lora}. QLoRA further stores the frozen backbone with 4-bit NF4
+quantization during training; this \emph{training-time} format should not be
+confused with the deployed GPTQ/AWQ INT4 checkpoints \cite{qlora}.
+
+\textbf{Supervised and preference-based adaptation.}
+SFT minimizes next-token
+negative log likelihood over demonstration responses. DPO learns from chosen and
+rejected completions under a reference policy. Its objective can be expressed compactly as
+\begin{equation}
+\mathcal L_{\rm DPO} = -\mathbb E\!\left[\log\sigma\!\left(
+\beta(\Delta_\theta-\Delta_{\rm ref})\right)\right],
+\end{equation}
+where $\Delta_\pi=\log\pi(y^+\mid x)-\log\pi(y^-\mid x)$, and
+$\beta$ controls the preference strength \cite{dpo}. 
+This study initializes
+DPO from the SFT model, not from the original pretrained backbone.
+
+\textbf{Weight-only quantization and serving.}
+GPTQ uses approximate second-order
+information to limit weight-rounding error \cite{gptq}. AWQ uses activation
+statistics to identify sensitive channels and adjust scaling \cite{awq}.
+vLLM improves serving efficiency through its attention and KV-cache memory
+management \cite{pagedattention}. IFEval measures compliance with verifiable
+instructions without requiring a separate model judge \cite{ifeval}.
+
+\section{Methodology}
+\subsection{Hardware, software, and experimental control}
+The main full-scale experiments used one NVIDIA A100-SXM4 GPU with 80 GB of
+memory on RunPod. Training used PyTorch, Transformers, PEFT, TRL,
+Accelerate, and bitsandbytes; model generation and evaluation used a separate
+vLLM environment. Quantization used GPTQModel and LLM Compressor.
+The recorded pseudorandom seed was 42, and evaluations used a context limit of
+4,096 tokens, a maximum of 16 concurrent sequences, and a vLLM GPU-memory
+utilization setting of 0.8. Separate Python environments were necessary because
+the training, quantization, and vLLM dependency combinations were not
+interchangeable. The source code and compact experiment artifacts are organized in the
+project repository \cite{repo}.
+
+\subsection{End-to-end model construction}
+\begin{enumerate}
+\item \textbf{Base.} Begin with \texttt{Qwen/Qwen2.5-7B}, the pretrained
+(non-Instruct) checkpoint \cite{qwen}.
+\item \textbf{SFT.} Convert \texttt{HuggingFaceH4/no\_robots} conversations
+into prompt--response examples. The final assistant response serves as the
+target, with earlier turns as context. Train QLoRA for one epoch, then merge the
+adapter into a BF16 SFT checkpoint.
+\item \textbf{DPO.} Prepare chosen/rejected response pairs from
+the UltraFeedback-Binarized dataset; use the SFT policy as the
+starting point and reference policy. Train one epoch with $\beta=0.1$, then
+merge the resulting adapter into the SFT checkpoint to obtain the final BF16
+DPO model.
+\item \textbf{Quantization.} Apply GPTQ and AWQ independently to the
+\emph{same merged DPO checkpoint}, using the two calibration distributions
+specified in Table~\ref{tab:calibration}.
+\item \textbf{Evaluation.} Run IFEval through lm-evaluation-harness with the
+vLLM backend. Compare prompt formats separately, then run a controlled random
+throughput workload on the uncompressed DPO model and two generic-calibrated
+INT4 models \cite{lmeval}.
+\end{enumerate}
+
+\begin{table*}[!t]
+\centering\small
+\caption{Recorded SFT and DPO training configurations. Both used QLoRA and
+one epoch.}\label{tab:traincfg}
+\begin{tabularx}{\textwidth}{@{}lXX@{}}
+\toprule
+\textbf{Setting} & \textbf{SFT} & \textbf{DPO}\\
+\midrule
+Data source & HuggingFaceH4/no\_robots & UltraFeedback-Binarized\\
+Data split & train & train\_prefs\\
+Selection & Full available prepared data & At most 10,000 pairs\\
+Validation fraction & 2\pct{} & 2\pct{}\\
+Maximum sequence length & 1,024 & 1,024\\
+Learning rate & $2\times10^{-4}$ & $1\times10^{-5}$\\
+Per-device microbatch & 1 & 1\\
+Gradient accumulation & 16 & 16\\
+LoRA rank / alpha & 16 / 32 & 16 / 32\\
+LoRA dropout & 0.05 & 0.05\\
+DPO $\beta$ & --- & 0.1\\
+Seed & 42 & 42\\
+\bottomrule
+\end{tabularx}
+\end{table*}
+
+\subsection{Calibration datasets and INT4 settings}
+\begin{table*}[!t]
+\centering\small
+\caption{The two prepared calibration conditions; both contain 128 samples.}
+\label{tab:calibration}
+\begin{tabularx}{\textwidth}{@{}lXX@{}}
+\toprule
+\textbf{Property} & \textbf{Generic} & \textbf{Chat}\\
+\midrule
+Dataset & WikiText-2 raw train split & no\_robots train split\\
+Tokenization & Concatenated text, sampled 512-token chunks & Qwen chat template, truncated to 512 tokens\\
+Saved sample count & 128 & 128\\
+Observed length range & 512 & 72--512\\
+Sampling seed & 42 & 42\\
+\bottomrule
+\end{tabularx}
+\end{table*}
+
+GPTQModel used four weight bits, group size 128, symmetric quantization,
+\texttt{desc\_act=false}, and the PyTorch GPTQ backend. LLM Compressor used an
+AWQ scaling modifier followed by a \texttt{W4A16\_ASYM} weight quantizer,
+excluding \texttt{lm\_head}; its saved configuration also specifies group
+size 128. Therefore this is a comparison of two \emph{practical implementation
+recipes}, not an isolated comparison of identical quantizer parameters:
+GPTQ's symmetric weights and AWQ's asymmetric weights are a meaningful
+confound \cite{gptq,awq}.
+
+\subsection{Evaluation protocols}
+\textbf{Instruction following.} The primary metric is IFEval
+\emph{prompt-level strict accuracy}: a prompt counts as correct only when its
+verifiable requirements are satisfied. All recorded IFEval jobs evaluated the
+full 541-prompt set with deterministic generation, zero-shot prompting, and
+up to 1,280 generated tokens. The raw condition bypassed chat templating; the
+chat condition applied the tokenizer's chat template. The two columns must not
+be pooled, because prompt formatting materially changes the input.
+
+\textbf{Throughput.} The preliminary vLLM benchmark generated 64 synthetic
+requests, each with 256 input and 128 output tokens. Four warm-up requests
+preceded one timed run for each model. The command used
+\texttt{max\_model\_len=4096}, \texttt{max\_num\_seqs=16}, and
+\texttt{gpu\_memory\_utilization=0.8}. Total throughput counts \emph{input
+and output} tokens; output-only throughput is derived separately from elapsed
+time. These measurements do not include a TTFT/TPOT distribution or multiple
+trials.
+
+\section{Results}
+\subsection{Training completion and validation}
+\begin{table}[!htbp]
+\centering\small
+\caption{Final training log values, transcribed from committed trainer states.}
+\label{tab:training}
+\begin{tabular}{@{}lrr@{}}
+\toprule
+\textbf{Metric} & \textbf{SFT} & \textbf{DPO}\\
+\midrule
+Optimizer steps & 579 & 598\\
+Train runtime (minutes) & 54.96 & 89.83\\
+Reported training loss & 1.8938 & 0.6281\\
+Reported evaluation loss & 1.8733 & 0.5984\\
+Evaluation token accuracy & 0.5737 & 0.7032\\
+Preference reward accuracy & --- & 0.7374\\
+Preference reward margin & --- & 0.2998\\
+\bottomrule
+\end{tabular}
+\end{table}
+The SFT and DPO losses arise from \emph{different objectives} and must not be
+interpreted as a directly comparable improvement from 1.89 to 0.63. In DPO,
+the held-out preference reward accuracy of 0.7374 indicates that the trained
+policy assigned a higher preference score to the chosen response for roughly
+74\pct{} of evaluated pairs. It does not imply a 74\pct{} IFEval score.
+
+\subsection{RQ1: Effect of SFT and DPO on IFEval}
+\begin{table}[!htbp]
+\centering\small
+\caption{Full-set IFEval prompt-level strict accuracy (541 prompts, higher
+is better). Raw and chat denote distinct zero-shot formatting conditions.}
+\label{tab:ifeval}
+\begin{tabular}{@{}lrr@{}}
+\toprule
+\textbf{Checkpoint} & \textbf{Raw} & \textbf{Chat-templated}\\
+\midrule
+Base Qwen2.5-7B & 29.02\pct{} & \textbf{37.52\pct{}}\\
+SFT & 29.21\pct{} & 30.87\pct{}\\
+DPO & \textbf{34.20\pct{}} & 33.27\pct{}\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[!htbp]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  width=0.98\columnwidth,height=4.8cm,
+  ybar,bar width=8pt,
+  ymin=0,ymax=43,
+  ylabel={Prompt-level strict accuracy (\%)},
+  symbolic x coords={Base,SFT,DPO},xtick=data,
+  enlarge x limits=0.26,
+  ymajorgrids=true,grid style={draw=rulegray},
+  legend style={draw=none,at={(0.5,1.01)},anchor=south,legend columns=2,font=\scriptsize},
+  tick label style={font=\scriptsize},label style={font=\scriptsize},
+  nodes near coords, nodes near coords style={font=\scriptsize,rotate=0},
+  every node near coord/.append style={/pgf/number format/fixed,/pgf/number format/precision=1},
+]
+\addplot[fill=barblue,draw=barblue] coordinates {(Base,29.02) (SFT,29.21) (DPO,34.20)};
+\addplot[fill=barteal,draw=barteal] coordinates {(Base,37.52) (SFT,30.87) (DPO,33.27)};
+\legend{Raw,Chat template}
+\end{axis}
+\end{tikzpicture}
+\caption{IFEval outcomes depend on both checkpoint and prompt formatting.}
+\label{fig:ifeval}
+\end{figure}
+
+In the raw condition, DPO improved on SFT by 4.99 percentage points and on
+the base model by 5.18 points. Under chat formatting, DPO improved on SFT by
+2.40 points, but was 4.25 points below the original base checkpoint. SFT
+itself did not consistently outperform the base model. These observations
+support a narrow conclusion: the selected DPO run improved instruction
+following \emph{relative to the SFT checkpoint}, not relative to the base
+model under every prompting protocol. MMLU, ARC-Challenge, and WikiText-2
+perplexity were planned but not completed; the proposed ``alignment tax''
+cannot be quantified from IFEval alone.
+
+\subsection{RQ2: INT4 storage and retained instruction-following}
+Both calibration conditions completed successfully for both quantizers. The
+GPTQ logs report a reduction from 14.19 GB for merged BF16 weights to 5.19 GB
+for the saved INT4 model, or 63.40\pct{} less storage. This is a
+\emph{checkpoint-size} comparison, not an observed peak-vRAM reduction.
+The AWQ generic output occupied approximately 5.2 GB on disk; the reported
+precisions and measurement methods differ slightly.
+
+\begin{table*}[!t]
+\centering\small
+\caption{Quantized-model IFEval prompt-level strict accuracy with chat
+templating. A dash means the exact score was not independently extracted
+from an available result artifact for this report, \emph{not} that the
+quantization or evaluation failed.}\label{tab:quantifeval}
+\begin{tabularx}{\textwidth}{@{}Xllr@{}}
+\toprule
+\textbf{Policy} & \textbf{Method} & \textbf{Calibration} & \textbf{Strict accuracy}\\
+\midrule
+DPO BF16 & None & --- & 33.27\pct{}\\
+DPO INT4 & GPTQ & WikiText-2 & \GPTQGenericStrict\\
+DPO INT4 & GPTQ & Chat data & 29.94\pct{}\\
+DPO INT4 & AWQ & WikiText-2 & 32.90\pct{}\\
+DPO INT4 & AWQ & Chat data & \AWQChatStrict\\
+\bottomrule
+\end{tabularx}
+\end{table*}
+
+The verified AWQ--WikiText-2 run was only 0.37 percentage points below the
+BF16 DPO baseline, whereas the verified GPTQ--chat run was 3.33 points below
+it. Comparing those two rows \emph{cannot isolate} AWQ from GPTQ because
+the calibration sources and symmetric/asymmetric quantization settings also
+differ. The two unfilled numerical cells should be populated only from the original
+lm-evaluation-harness result JSONs before claiming a complete factorial
+calibration-sensitivity comparison. A CPU-only recovery utility and its source
+hashes are provided in the repository; the missing values are deliberately not
+estimated from neighboring conditions. The four models themselves were produced,
+and all four IFEval jobs were described as completed in the experimental log.
+
+\subsection{RQ3: Preliminary vLLM efficiency comparison}
+\begin{table*}[!t]
+\centering\small
+\caption{One measured synthetic throughput run per model on the A100 80 GB;
+64 requests of 256 input and 128 output tokens, after four warm-ups.}
+\label{tab:throughput}
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+\textbf{Checkpoint} & \textbf{Elapsed (s)} & \textbf{Req/s} & \textbf{Total tok/s} & \textbf{Output tok/s}\\
+\midrule
+DPO BF16 & 6.392 & 10.01 & 3,844.62 & 1,281.54\\
+GPTQ generic & 3.850 & 16.62 & \textbf{6,383.47} & \textbf{2,127.82}\\
+AWQ generic & 3.854 & 16.60 & 6,376.23 & 2,125.41\\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\begin{figure}[!htbp]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  width=0.98\columnwidth,height=4.8cm,
+  ybar,bar width=18pt,
+  ymin=0,ymax=7300,
+  ylabel={Total tokens per second},
+  symbolic x coords={BF16,GPTQ,AWQ},xtick=data,
+  enlarge x limits=0.28,
+  ymajorgrids=true,grid style={draw=rulegray},
+  tick label style={font=\scriptsize},label style={font=\scriptsize},
+  nodes near coords, nodes near coords style={font=\scriptsize},
+  every node near coord/.append style={/pgf/number format/fixed,/pgf/number format/precision=0},
+]
+\addplot[fill=barteal,draw=barteal] coordinates {(BF16,3844.62) (GPTQ,6383.47) (AWQ,6376.23)};
+\end{axis}
+\end{tikzpicture}
+\caption{Single-run total throughput. Values are not means and have no
+estimated run-to-run variance.}\label{fig:throughput}
+\end{figure}
+
+Relative to BF16, total throughput was $1.660\times$ with GPTQ and
+$1.658\times$ with AWQ under this one workload.
+The GPTQ--AWQ difference was less than 0.2\pct{} and should not be treated
+as significant without repeated trials. Although the throughput result is
+encouraging, it does \emph{not} locate the requested efficiency crossover:
+there were no measured sweeps at 1, 4, 16, and 64 concurrent requests,
+no TTFT/TPOT distributions, and no repeated trials for mean $\pm$
+standard deviation. The experiment also measured BF16, not FP16; both
+are 16-bit floating-point formats but should be named accurately.
+
+\section{Implementation Journey and Learning Outcomes}
+\subsection{Learning progression: concepts to experiments}
+I began by studying the mechanics of transformer attention, the difference
+between prefill and autoregressive decode, KV-cache growth, and how batching
+affects GPU utilization. Writing and experimenting with attention code helped
+me understand why GPU inference cannot be judged by parameter count alone.
+I then read the key ideas behind LoRA, QLoRA, DPO, GPTQ, AWQ, and PagedAttention
+and translated the research questions into concrete experiments instead of
+stopping at an abstract design.
+
+My first practical milestone was to validate CUDA, model loading, tokenization,
+training data, and a small training run. I separated smoke tests from the
+full experiment so that a successful forward pass would not be mistaken for
+evidence of model quality. The full SFT and DPO jobs were run only after the
+model and data paths were checked. I saved adapter checkpoints and merged them
+in the correct order: base $\rightarrow$ SFT $\rightarrow$ DPO.
+
+\subsection{Engineering decisions and lessons learned}
+\begin{enumerate}
+\item \textbf{Preparing datasets correctly.} For SFT I used assistant-only
+targets rather than training the model to reproduce user text. For DPO I
+matched chosen and rejected completions against the same prompt and preserved
+the SFT policy as the reference. I learned that the definition of a training
+example is as important as the training API.
+\item \textbf{Debugging chat-template output.} While constructing calibration
+data, every conversation initially appeared to have length two. The failure
+was not bad source data: the installed Transformers version returned a
+mapping containing \texttt{input\_ids} and \texttt{attention\_mask}, so
+\texttt{len(...)} counted keys rather than tokens. Requesting
+\texttt{return\_dict=False} fixed the processing path, and explicit
+sample-length assertions verified 128 real token sequences per condition.
+\item \textbf{Understanding quantization workflows.} I learned the distinction
+between the NF4 backbone used to train QLoRA adapters and the GPTQ/AWQ INT4
+weights intended for deployment. I built both quantized models from the same
+merged DPO checkpoint and recorded the group size and symmetry differences
+rather than calling the recipes identical.
+\item \textbf{Separating environments and storage.} Package-version conflicts
+between training, vLLM, and quantization made isolated Python environments
+necessary. RunPod's object-backed \texttt{/workspace} mount also behaved
+differently from a local filesystem when preserving timestamps. This made
+checksum verification and tar-based backups important engineering steps.
+\item \textbf{Evaluating the right claim.} I initially expected post-training
+to improve instruction-following automatically. The IFEval results showed why
+that assumption is unsafe: DPO improved over SFT, yet the original base model
+remained stronger in the chat-formatted condition. Separating raw and chat
+prompt protocols changed the scientific interpretation of the outcome.
+\item \textbf{Managing a bounded GPU budget.} A fixed cloud-compute budget
+forced prioritization of completed training, calibrated INT4 checkpoints,
+full IFEval runs, and a smaller throughput comparison. I learned to distinguish
+strong evidence from exploratory measurements and to preserve outputs before
+ending the rented GPU session.
+\end{enumerate}
+
+\subsection{Skills developed}
+The work provided direct practice with PyTorch and Hugging Face model
+internals, PEFT adapters, preference datasets, GPU-memory accounting,
+post-training quantization, vLLM generation, the lm-evaluation-harness,
+experiment logging, command-line reproducibility, and interpreting
+performance data. Just as importantly, it improved my ability to document
+negative outcomes, identify confounding variables, and state the limits of an
+empirical result without overstating it.
+
+\section{Threats to Validity}
+This section concerns the \emph{interpretation of results that were actually
+measured}. It is distinct from the unperformed experiments in
+Section~\ref{sec:scope}.
+
+\subsection{Internal validity: controls and confounding}
+\textbf{Training configuration.} SFT and DPO were each trained for one epoch
+with one principal seed and hyperparameter setting. The DPO $\beta$ and
+learning-rate choices were not swept. Accordingly, observed gains characterize
+one operating point, not an optimum or a general effect of DPO.
+
+\textbf{Quantization recipe differences.} The GPTQ runs used symmetric INT4
+weights whereas the AWQ runs used the asymmetric \texttt{W4A16\_ASYM} recipe.
+Differences in checkpoint quality may reflect the algorithm, the quantizer
+convention, calibration data, or interactions among them. Even if all four
+scores are recovered, the experiment supports a comparison of \emph{practical
+recipes}, not a clean isolation of the two algorithms.
+
+\subsection{Construct validity: what metrics measure}
+\textbf{Instruction-following protocol.} Raw and chat-templated prompts are
+different inputs. The base-chat advantage shows why cross-format comparisons
+cannot be interpreted as training effects. IFEval strict accuracy checks
+verifiable instructions but does not, by itself, measure general knowledge,
+helpfulness, factuality, or the proposed alignment tax.
+
+\textbf{Throughput as a proxy for serving quality.} The throughput test used
+synthetic 256-token inputs and 128-token outputs. Aggregate tokens/s is not
+interchangeable with first-token latency (TTFT), per-token latency (TPOT), or
+tail latency. The approximately 1.66$\times$ improvements therefore apply
+only to the measured synthetic workload.
+
+\subsection{External validity and statistical precision}
+All principal runs used a single A100 80-GB environment and one 7B model
+family. Hardware architecture, model structure, CUDA kernels, request mix,
+and serving settings may change the relative advantage of INT4 weights.
+Furthermore, one timed run per throughput configuration provides no estimate
+of variance; the small GPTQ--AWQ difference should not be described as a
+reliable ranking. One seed per training stage likewise limits uncertainty
+claims about quality.
+
+\subsection{Data and artifact validity}
+Chat calibration samples came from the same \emph{source distribution} as
+SFT training rather than from a separately curated held-out calibration
+corpus. IFEval remains a distinct evaluation dataset, but calibration effects
+may not transfer to other conversations or domains. Two quantized IFEval
+jobs were described as completed, yet their exact numerical scores were not
+independently recovered for this manuscript; those cells are marked as
+unverified in Table~\ref{tab:quantifeval}. Missing traceability is a reporting
+limitation, not evidence of a failed job.
+
+\section{Completed Scope and Incomplete Work}
+\label{sec:scope}
+The revised semester plan was broader than the experiments affordable within
+the final cloud-compute budget. Table~\ref{tab:coverage} explicitly distinguishes
+\emph{completed work}, \emph{partial evidence}, and \emph{work not run}.
+
+\begin{table*}[!t]
+\caption{Coverage against the revised CIS 6900 semester plan. ``Not run''
+is different from ``completed but score unverified.''}
+\label{tab:coverage}
+\centering\small
+\begin{tabularx}{\textwidth}{@{}p{0.22\textwidth}p{0.17\textwidth}X@{}}
+\toprule
+\textbf{Planned component} & \textbf{Status} & \textbf{Evidence / outstanding gap}\\
+\midrule
+SFT and DPO training & Completed & One full training run per stage; saved adapters, merged policy, and training histories.\\
+Base/SFT/DPO instruction following & Completed & IFEval on 541 prompts in both raw and chat-templated conditions.\\
+INT4 quantization & Completed & GPTQ and AWQ, each with generic and chat calibration (four saved models).\\
+INT4 IFEval & Jobs completed; results partially verified & Four chat-format evaluations described; exact strict scores for GPTQ generic and AWQ chat not independently transcribed into this report.\\
+Quality regression checks & Not run & MMLU, ARC-Challenge, and WikiText-2 perplexity; no supported alignment-tax conclusion.\\
+vLLM throughput comparison & Preliminary & One timed 64-request random workload for BF16, GPTQ generic, and AWQ generic.\\
+Full serving benchmark & Not run & Concurrency 1/4/16/64, TTFT, TPOT, peak GPU memory, and repeated trials with mean $\pm$ standard deviation.\\
+Framework and kernel study & Not run & Transformers-vs-vLLM comparison and Triton INT4 kernel (or KV-cache/Nsight fallback).\\
+\bottomrule
+\end{tabularx}
+\end{table*}
+
+\textbf{What was completed.} The end-to-end experimental pipeline---base
+model to SFT to DPO to four INT4 variants---is operational. The central
+instruction-following comparison and the initial three-model serving
+throughput comparison were measured. These results support RQ1 for IFEval,
+RQ2 for model construction and partially recovered IFEval comparisons, and
+RQ3 for a single throughput operating point.
+
+\textbf{What cannot be claimed.} Without the knowledge-regression tasks,
+the study cannot estimate an alignment tax. Without a concurrency sweep,
+it cannot locate the efficiency crossover or construct a defensible
+accuracy--latency Pareto frontier. Without the proposed kernel or profiling
+fallback, it cannot claim a measured custom-kernel improvement.
+
+\section{Future Work}
+The following work is prioritized by how directly it closes existing evidence
+gaps, rather than by its implementation complexity.
+
+\begin{enumerate}
+\item \textbf{Consolidate the recorded IFEval artifacts.} Recover the exact
+GPTQ-generic and AWQ-chat strict accuracies from their saved harness JSONs,
+then report all four conditions side by side. This is an artifact-recovery
+task rather than a request to re-run quantization.
+\item \textbf{Test for knowledge regressions.} Evaluate Base, SFT, and DPO
+on MMLU, ARC-Challenge, and WikiText-2 perplexity with matched protocols.
+Only then can RQ1's ``alignment tax'' component be quantified.
+\item \textbf{Measure serving latency and concurrency.} Repeat workloads
+at request levels 1, 4, 16, and 64 after warm-up, recording throughput,
+TTFT, TPOT, and peak allocated GPU memory, with at least three measured
+trials and mean $\pm$ standard deviation. This is necessary to answer
+RQ3's crossover question and estimate a Pareto frontier.
+\item \textbf{Add systems-level depth.} Compare a Triton INT4
+(de)quantization kernel against the library implementation; if not feasible,
+run the plan's KV-cache measurement or PagedAttention profiling fallback.
+\end{enumerate}
+
+\section{Conclusion}
+The study completed the principal post-training and quantization sequence
+for Qwen2.5-7B, including SFT, DPO, four calibrated INT4 checkpoints, and
+IFEval analysis. The selected DPO run improved instruction following over
+SFT in both prompt formats, while the base model achieved the highest
+chat-templated strict score. GPTQ reduced checkpoint storage by 63.40\%.
+In one synthetic vLLM experiment, generic-calibrated GPTQ and AWQ delivered
+approximately 1.66$\times$ BF16 total token throughput.
+
+The central finding is not that any method wins universally, but that
+post-training and weight compression exhibit measurable and configuration-
+dependent trade-offs. The retained IFEval results, code, and training logs
+provide a reproducible foundation; the explicitly enumerated missing
+benchmarks delimit what the present study can conclude.
+
+\appendix
+\section{Reproduction Commands}
+The following commands show the project stages and the names of the saved
+artifacts. They assume the repository is cloned, compatible GPU environments
+are installed, and the required Hugging Face datasets are available.
+
+\begin{lstlisting}
+git clone https://github.com/such283/llm-posttraining.git
+cd llm-posttraining
+
+# SFT and DPO (training environment)
+python -m scripts.train_sft --config configs/sft_full.yaml
+python -m scripts.merge_sft \
+  --adapter outputs/sft_full/adapter \
+  --output outputs/sft_merged
+python -m scripts.train_dpo --config configs/dpo_full.yaml
+
+# Calibration and GPTQ (appropriate environment)
+python -m scripts.prepare_calibration
+python scripts/quantize_gptq.py generic
+python scripts/quantize_gptq.py chat
+
+# AWQ (LLM Compressor environment)
+python scripts/quantize_awq.py generic
+python scripts/quantize_awq.py chat
+\end{lstlisting}
+
+The DPO adapter must be merged into \texttt{outputs/sft\_merged} before the
+four quantization commands above are run. The compact primary artifacts are
+\texttt{results/training/}, \texttt{results/eval\_sft\_vllm/},
+\path{results/raw/harness/}, \texttt{results/quantization/}, and
+\texttt{results/throughput/}. The actual model checkpoints are substantially
+larger and should be archived separately from Git.
+
+\section{Artifact Provenance and Verification}
+The study makes three evidence distinctions. \emph{Recorded} means a value
+appears in a preserved primary JSON or trainer state. \emph{Transcribed}
+means it appeared in the experiment terminal log supplied during the study.
+\emph{Not independently recovered} means a job was reported complete, but
+its numerical result JSON was unavailable when this manuscript was assembled.
+Only the first two categories are quoted numerically. Results are not replaced
+with theoretical expectations or nearby values.
+\begin{itemize}
+\item SFT/DPO hyperparameters: \texttt{configs/sft\_full.yaml} and
+\texttt{configs/dpo\_full.yaml}; training statistics:
+\path{results/training/*_trainer_state.json}.
+\item Base and SFT IFEval: \path{results/eval_sft_vllm/summary.json}.
+DPO and INT4 IFEval: corresponding lm-evaluation-harness run outputs under
+\path{results/raw/harness/}; terminal records supplied during the study
+provide the values reproduced in Tables~\ref{tab:ifeval} and
+\ref{tab:quantifeval}.
+\item Quantizer settings (GPTQ and AWQ; generic and chat) are saved in
+\texttt{results/quantization/}.
+\item Timed throughput: \path{results/throughput/dpo_merged.json},
+\path{results/throughput/gptq_generic.json}, and
+\path{results/throughput/awq_generic.json}. A machine-readable,
+self-describing study summary is stored in
+\path{results/summary_for_report.csv}.
+\item The repository README summarizes the completed study and explicitly
+labels unmeasured experiments. The numerical claims in this manuscript rely on
+stored result JSONs or recorded terminal logs, not README prose; any absent
+primary JSON files are disclosed as artifact-availability limitations.
+\end{itemize}
+
+If the original lm-evaluation-harness JSONs are available in the repository
+or a saved \texttt{all\_evaluation\_results.tar.gz} archive, both unverified
+scores can be recovered locally (without GPU):
+\begin{lstlisting}
+python scripts/recover_ifeval_results.py \
+  --update-tex \
+  report/CIS6900_Independent_Study_Research_Paper.tex
+\end{lstlisting}
+The script records source file paths and SHA-256 checksums and only fills
+scores backed by a result JSON. An absent value remains a dash rather than
+an invented numerical outcome.
+
+\begin{thebibliography}{99}
+\bibitem{repo} S. Chitumalla, ``LLM Post-Training + Inference Optimization,''
+project source code and experiment artifacts, 2026.
+\url{https://github.com/such283/llm-posttraining}.
+\bibitem{qwen} Qwen Team, ``Qwen2.5-7B,'' model card and documentation.
+\url{https://huggingface.co/Qwen/Qwen2.5-7B}.
+\bibitem{instructgpt} L. Ouyang et al., ``Training Language Models to Follow
+Instructions with Human Feedback,'' \emph{Advances in Neural Information
+Processing Systems}, 2022.
+\bibitem{lora} E. J. Hu et al., ``LoRA: Low-Rank Adaptation of Large Language
+Models,'' \emph{International Conference on Learning Representations}, 2022.
+\bibitem{qlora} T. Dettmers et al., ``QLoRA: Efficient Finetuning of Quantized
+LLMs,'' \emph{Advances in Neural Information Processing Systems}, 2023.
+\bibitem{dpo} R. Rafailov et al., ``Direct Preference Optimization: Your
+Language Model Is Secretly a Reward Model,'' \emph{Advances in Neural
+Information Processing Systems}, 2023.
+\bibitem{ifeval} J. Zhou et al., ``Instruction-Following Evaluation for Large
+Language Models,'' arXiv:2311.07911, 2023.
+\bibitem{gptq} E. Frantar et al., ``GPTQ: Accurate Post-Training Quantization
+for Generative Pre-trained Transformers,'' \emph{International Conference on
+Learning Representations}, 2023.
+\bibitem{awq} J. Lin et al., ``AWQ: Activation-aware Weight Quantization for
+LLM Compression and Acceleration,'' \emph{Proceedings of Machine Learning
+and Systems}, 2024.
+\bibitem{pagedattention} W. Kwon et al., ``Efficient Memory Management for
+Large Language Model Serving with PagedAttention,'' \emph{ACM Symposium on
+Operating Systems Principles}, 2023.
+\bibitem{lmeval} L. Gao et al., ``A Framework for Few-shot Language Model
+Evaluation,'' arXiv:2110.11309, 2021.
+\bibitem{ultrafeedback} G. Cui et al., ``UltraFeedback: Boosting Language
+Models with Scaled AI Feedback,'' arXiv:2310.01377, 2023.
+\bibitem{wikitext} S. Merity, C. Xiong, J. Bradbury, and R. Socher,
+``Pointer Sentinel Mixture Models,'' \emph{International Conference on
+Learning Representations}, 2017 (introducing WikiText).
+\bibitem{datasets} Hugging Face H4, ``no\_robots'' and ``ultrafeedback\_binarized,''
+dataset cards. \url{https://huggingface.co/datasets/HuggingFaceH4/no_robots};
+\url{https://huggingface.co/datasets/HuggingFaceH4/ultrafeedback_binarized}.
+\bibitem{vllm} vLLM Project, documentation and source code.
+\url{https://docs.vllm.ai/}.
+\bibitem{gptqmodel} ModelCloud, GPTQModel documentation and source code.
+\url{https://github.com/ModelCloud/GPTQModel}.
+\bibitem{llmcompressor} vLLM Project, LLM Compressor documentation.
+\url{https://docs.vllm.ai/projects/llm-compressor/}.
+\end{thebibliography}
+\end{document}

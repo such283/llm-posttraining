@@ -1,136 +1,139 @@
-# CIS 6900 — LLM Post-Training + Inference Optimization
+# CIS 6900 — LLM Post-Training and Inference Optimization
 
-Research project for Fall 2026. Advisor: Dr. Guangjing Wang.
+**Fall 2026 independent study | University of South Florida**  
+**Student:** Supradeep Chitumalla · **Advisor:** Dr. Guangjing Wang  
+**Status:** Experimental work completed to a reduced scope; manuscript and results are being consolidated for submission.
 
-> **Status: engineering scaffold / first experiments, not completed research results.**
-> No GPU training or scientific evaluation was performed while preparing this repository.
-> All scripts must be smoke-tested on the rental GPU before running full experiments.
+This project investigates how supervised fine-tuning (SFT), direct preference optimization (DPO), and four-bit post-training quantization affect a **Qwen2.5-7B base model**. The study also measures a preliminary throughput comparison under vLLM. It is an *implementation and empirical evaluation study*, not a claim of a new training or quantization algorithm.
 
-## Research questions
+## Research questions and evidence
 
-1. **RQ1 — Post-training trade-off:** How do SFT and DPO affect instruction following (IFEval) and potential alignment tax (MMLU, ARC-Challenge, WikiText-2 perplexity)?
-2. **RQ2 — Quantization:** Compare GPTQ INT4 and AWQ INT4 with generic and chat-formatted calibration data.
-3. **RQ3 — Efficiency crossover:** Compare weight-only INT4 to FP16 under vLLM across concurrent request levels 1, 4, 16, 64; measure TTFT, TPOT, throughput, and GPU memory.
+| Research question | What the completed work supports | What remains outside the measured scope |
+| --- | --- | --- |
+| **RQ1 — Post-training** | One QLoRA SFT and one DPO run; full IFEval comparisons of Base, SFT, and DPO using both raw and chat-templated prompts | MMLU, ARC-Challenge and WikiText-2 perplexity; therefore **no measured alignment tax** |
+| **RQ2 — Quantization** | Four INT4 checkpoints: GPTQ and AWQ, each calibrated on WikiText-2 or chat-formatted `no_robots`; completed IFEval runs | Two exact result values still need retrieval from the original IFEval JSONs to complete the numerical table |
+| **RQ3 — Inference efficiency** | One comparable 64-request synthetic throughput run for BF16 DPO, GPTQ generic and AWQ generic | Concurrency crossover, TTFT/TPOT distributions, peak-memory comparisons, repeated trials |
 
-## Current implementation scope
+### End-to-end pipeline
 
-- **Implemented as first-stage scripts:** base-model generation smoke test under both raw and chat-formatted prompts; deterministic SFT and DPO dataset transformation; SFT QLoRA training; SFT merge; DPO QLoRA training; metadata capture; sample dataset unit tests.
-- **Not yet implemented:** formal IFEval/MMLU/ARC/perplexity evaluation; GPTQ/AWQ calibration and quantization; vLLM server benchmark; Triton kernel; report figures.
-- **Not yet validated:** GPU execution of the training code on the selected A100 instance. Treat these as a starting implementation that may require dependency-specific changes after the first actual smoke test.
-
-## Requirements and storage
-
-Target GPU: single NVIDIA A100 PCIe 40 GB, BF16 capable. QLoRA stores the frozen pretrained model in 4-bit NF4 and trains LoRA adapters; it is **not** final INT4 GPTQ/AWQ quantization.
-
-**Storage warning:** the 32 GB disk shown on the initial Vast.ai instance is too small for all project stages. Allocate **at least 100–150 GB** of usable storage before beginning full training and the BF16 merge, or arrange another durable artifact location. Do not assume instance-local data persists after deletion. Back up each adapter/checkpoint to a durable destination.
-
-## Installation
-
-```bash
-# Execute from the cloned repository's root. On Vast.ai:
-cd /workspace
-# git clone <your-actual-GitHub-repository-URL>
-# cd llm-posttraining
-
-# Use a preinstalled CUDA-enabled PyTorch matching the server's driver, or
-# install a compatible official PyTorch CUDA wheel first if missing.
-python -c "import torch; print(torch.__version__, torch.cuda.is_available())"
-
-python -m pip install -r requirements.txt
-python -m pip install -e . --no-deps
-python -m pip freeze > environment.freeze.txt
-python -m pytest -q
-python -m scripts.preflight
+```text
+Qwen/Qwen2.5-7B (base)
+    │
+    ├─ QLoRA SFT: HuggingFaceH4/no_robots
+    │      └─ SFT adapter → merged BF16 SFT
+    │
+    ├─ QLoRA DPO: HuggingFaceH4/ultrafeedback_binarized
+    │      └─ DPO adapter → merged BF16 DPO
+    │
+    ├─ GPTQ INT4 ── WikiText-2 generic calibration (128 samples)
+    │             └─ chat calibration (128 samples)
+    ├─ AWQ INT4 ─── WikiText-2 generic calibration (128 samples)
+    │             └─ chat calibration (128 samples)
+    └─ IFEval and vLLM inference measurements
 ```
 
-`requirements.txt` constrains API families but is not a locked environment. Commit `environment.freeze.txt` with each milestone once the installation works. Store `nvidia-smi` output separately in your lab notes. No Hugging Face token needs to be checked into Git.
+**Critical checkpoint order:** The DPO adapter is applied to the **SFT-merged checkpoint**, not to the original Qwen base model. All four deployment quantizations start from the **same merged DPO model**.
 
-## Experiment sequence
+## Recorded results
 
-### 0. GPU and model smoke test (no training)
+### Base → SFT → DPO: IFEval
+
+**Prompt-level strict accuracy** on the full 541-prompt IFEval task. All conditions are zero-shot; raw and chat are **separate prompt-format conditions** and must not be pooled.
+
+| Checkpoint | Raw | Chat template |
+| --- | ---: | ---: |
+| Base | 29.02% | **37.52%** |
+| SFT | 29.21% | 30.87% |
+| DPO | **34.20%** | 33.27% |
+
+The reported DPO run improves on **SFT** by **4.99 percentage points** (raw) and **2.40 percentage points** (chat), but the original base model retains the best chat-templated score. The post-training gain is **not universal**. Source: `results/eval_sft_vllm/summary.json`, DPO lm-evaluation-harness artifacts, and experiment logs.
+
+### INT4 quality: chat-templated IFEval
+
+| Model | Calibration | Strict accuracy | Verification |
+| --- | --- | ---: | --- |
+| BF16 DPO | Not applicable | 33.27% | Recorded |
+| GPTQ INT4 | WikiText-2 | Pending extraction | Evaluation job completed; numerical JSON not independently recovered |
+| GPTQ INT4 | Chat | 29.94% | Recorded terminal output |
+| AWQ INT4 | WikiText-2 | 32.90% | Recorded terminal output |
+| AWQ INT4 | Chat | Pending extraction | Evaluation job completed; numerical JSON not independently recovered |
+
+These are **practical-recipe** comparisons, not an isolated algorithmic A/B test: GPTQ used symmetric 4-bit weights; AWQ used the asymmetric `W4A16_ASYM` recipe. Calibration data also differ. To recover any remaining scores *without a GPU*, run:
 
 ```bash
-python -m scripts.baseline --config configs/baseline.yaml
+python scripts/recover_ifeval_results.py
 ```
 
-Outputs in `results/baseline/`: metadata and raw/chat-formatted generations. This checks that the model loads and can answer. The wall-time and allocated-memory data here are **diagnostic only**, not TTFT/TPOT or formal throughput benchmarks.
+This scans the original harness result JSON files and creates `results/ifeval_quantized_recovered.csv` containing the original source path and SHA-256 for every recovered value. Add `--update-tex report/CIS6900_Independent_Study_Research_Paper.tex` to fill only values supported by a recovered JSON. Never infer a missing score from another model's evaluation or re-label incomplete evidence as measured.
 
-### 1. Inspect datasets
+### Checkpoint size and preliminary throughput
 
-```bash
-python -m scripts.inspect_data --stage sft --n 2
-python -m scripts.inspect_data --stage dpo --n 2
-```
+The GPTQ logs measured **14.19 GB BF16 → 5.19 GB INT4**, a **63.40% reduction in saved checkpoint size**, *not* measured peak GPU memory.
 
-- SFT: `HuggingFaceH4/no_robots`, split `train`.
-- DPO: `HuggingFaceH4/ultrafeedback_binarized`, split `train_prefs`.
+One vLLM run per model was performed after four warm-up prompts using **64 synthetic requests**, each with **256 input and 128 output tokens**, on an NVIDIA **A100-SXM4-80GB** GPU:
 
-The data conversion uses the **last assistant turn** as the SFT target, with earlier turns as context. This is a documented modeling decision: it avoids training on user messages, but is not the same as learning on *every* assistant turn of multi-turn conversations.
+| Checkpoint | Requests/s | Total tokens/s | Output tokens/s |
+| --- | ---: | ---: | ---: |
+| DPO BF16 | 10.01 | 3,844.62 | 1,281.54 |
+| GPTQ INT4, generic | 16.62 | **6,383.47** | **2,127.82** |
+| AWQ INT4, generic | 16.60 | 6,376.23 | 2,125.41 |
 
-For DPO, the common prompt is extracted from the chosen/rejected examples and the two alternative assistant completions are separated. A seeded shuffle, fixed selection size, and held-out validation split make the prepared data reproducible. Invalid rows are excluded and counts are logged.
+The quantized checkpoints achieved ~**1.66×** BF16 total throughput **for this single synthetic workload**. These data **do not establish** latency improvements, statistical significance, an optimal batch size, or the requested efficiency crossover. The original JSON files are `results/throughput/{dpo_merged,gptq_generic,awq_generic}.json`.
 
-### 2. Small SFT QLoRA test
+## Code and artifacts
 
-```bash
-python -m scripts.train_sft --config configs/sft_smoke.yaml
-```
+| Path | Purpose |
+| --- | --- |
+| `configs/` | Training and evaluation configurations |
+| `scripts/train_sft.py`, `scripts/train_dpo.py`, `scripts/merge_sft.py` | Model adaptation and merge |
+| `scripts/prepare_calibration.py` | Deterministic generic/chat calibration generation |
+| `scripts/quantize_gptq.py`, `scripts/quantize_awq.py` | Four INT4 quantization runs |
+| `scripts/evaluate_sft_vllm.py` | vLLM + lm-evaluation-harness IFEval evaluation |
+| `scripts/recover_ifeval_results.py` | Recover exact metrics from existing JSON artifacts (CPU only) |
+| `results/eval_sft_vllm/`, `results/raw/harness/` | IFEval summaries and original runs, where committed |
+| `results/throughput/` | Preliminary synthetic throughput JSONs |
+| `report/CIS6900_Independent_Study_Research_Paper.tex` | Overleaf-ready IEEE-style research manuscript |
+| `docs/advisor_qa.md` | Technical discussion and advisor defense preparation |
+| `docs/experiment_status.md` | Evidence ledger for completed, partial, and unperformed work |
+| `results/summary_for_report.csv` | Compact, machine-readable metric summary with evidence labels |
 
-Uses 64 examples and 5 optimizer steps, then saves the adapter under `outputs/sft_smoke/adapter`. A short run verifies wiring and loss behavior; it is **not** the research SFT checkpoint.
+**Reproducibility caveat:** model checkpoints, GPU environments, software versions and locally archived trainer states are not necessarily included in Git. Please preserve checkpoint archives separately; do **not** upload full model weights, API keys, tokens, or credentials. The original training environment and dependency versions may need recreation for reruns; this README does not claim a one-command fully reproducible installation.
 
-### 3. Full SFT (after successful smoke test)
+## Training and quantization (reference commands)
+
+Execute these in appropriate, **separate Python environments** from the repository root; the large runs require a GPU and existing dependencies/checkpoints:
 
 ```bash
 python -m scripts.train_sft --config configs/sft_full.yaml
-```
-
-Saves the final SFT adapter to `outputs/sft_full/adapter`.
-
-### 4. Merge SFT into BF16
-
-```bash
-python -m scripts.merge_sft \
-  --adapter outputs/sft_full/adapter \
-  --output outputs/sft_merged
-```
-
-This creates an unquantized SFT initialization. Preserve this as the DPO reference policy. Be sure enough disk space exists before running this step.
-
-### 5. Small DPO QLoRA test
-
-```bash
-python -m scripts.train_dpo --config configs/dpo_smoke.yaml
-```
-
-Then use `configs/dpo_full.yaml` for the planned ~10,000 pairs:
-
-```bash
+python -m scripts.merge_sft --adapter outputs/sft_full/adapter --output outputs/sft_merged
 python -m scripts.train_dpo --config configs/dpo_full.yaml
+
+# Merge the DPO adapter into outputs/sft_merged before quantizing.
+python -m scripts.prepare_calibration
+python scripts/quantize_gptq.py generic
+python scripts/quantize_gptq.py chat
+python scripts/quantize_awq.py generic
+python scripts/quantize_awq.py chat
 ```
 
-**Reference-model correctness:** DPO starts from `outputs/sft_merged`, **not** the raw Qwen base model. TRL's PEFT reference mechanism uses the initial SFT policy when no separate reference model is provided. This avoids comparing against an incorrect pretrained reference.
+During this study, the training setup used QLoRA (NF4 for the frozen base); GPTQ/AWQ were a **second, deployment-oriented post-training quantization step**. Do not conflate these representations or their error sources.
 
-## Research comparison protocol (to implement next)
+## Limitations and future work
 
-- **Quality:** IFEval primary, MMLU/ARC-Challenge/WikiText-2 perplexity regression checks; optional GSM8K and MT-Bench.
-- **Prompt format control:** Each checkpoint (base, SFT, DPO) should be evaluated under both raw/few-shot and chat-formatted/zero-shot conditions; report them separately rather than comparing unlike prompt formats as if the difference were exclusively fine-tuning.
-- **Serving:** Benchmark BF16/FP16 and each INT4 method on the **same GPU**, identical request lengths and concurrency settings, fixed seeds, one warm-up followed by **at least three measured runs**, reporting mean and standard deviation. vLLM max concurrency is not guaranteed to equal internal batch size.
-- **Quantization:** GPTQ and AWQ, each with generic and chat-formatted calibration distributions; same quality benchmark suite for all variants.
-- **Systems extension:** Triton INT4 dequantization kernel or documented KV-cache / Nsight fallback.
+* **Training:** one primary seed and one main SFT/DPO configuration; no learning-rate or DPO-beta sweeps.
+* **Quality:** IFEval measures compliance with verifiable instructions, not general reasoning or a knowledge regression. MMLU/ARC/perplexity were **not run**.
+* **Quantization:** GPTQ/AWQ methods, symmetry conventions, calibration sources and kernels are confounded; chat calibration was drawn from the SFT source distribution.
+* **Inference:** one 64-request throughput measurement per model; no confidence intervals, TTFT, TPOT, multi-concurrency crossover, or measured peak-VRAM comparison.
+* **Systems extension:** the proposed Triton INT4 dequantization kernel / KV-cache or Nsight fallback was **not completed**.
+* **Artifacts:** exact scores for two completed INT4 evaluations are **not included in the current manuscript** until extracted from source JSONs.
 
-## Scientific integrity / reproducibility
+The advisor-approved Fall 2026 semester plan envisioned a broader experimental matrix. This reduced scope reflects actual work completed under a limited rented-GPU budget and should be interpreted accordingly.
 
-- Git stores source, configuration, code reviewable by the advisor, and compact result summaries. It **does not store** model weights, private tokens, full downloaded datasets, or credentials.
-- Do not claim results for experiments that have not been run.
-- For a formal comparison, record exact HF model revision, dataset revision/fingerprint, software lockfile, driver/CUDA details, command line, seed, and hardware specification. `run_metadata.json` captures most software/hardware details; the exact upstream revision still needs to be pinned before final experiments.
-- The SFT data `no_robots` is CC BY-NC 4.0; check its noncommercial license before any redistribution or commercial use. Only download it on the training machine.
-- Document failed runs and OOM events alongside successful runs. A smoke test is not a substitute for a held-out evaluation.
+## References
 
-## Reference documentation
+The full technical report contains the academic bibliography (LoRA, QLoRA, DPO, GPTQ, AWQ, IFEval, PagedAttention and related tooling). Also see the model and dataset documentation:
 
-- [Research plan: CIS 6900 Fall 2026, Revision 2] (see advisor-approved PDF)
-- [Qwen2.5-7B base](https://huggingface.co/Qwen/Qwen2.5-7B)
-- [TRL SFTTrainer](https://huggingface.co/docs/trl/sft_trainer)
-- [TRL DPOTrainer](https://huggingface.co/docs/trl/dpo_trainer)
-- [PEFT 4-bit QLoRA](https://huggingface.co/docs/peft/developer_guides/quantization)
-- [no_robots dataset](https://huggingface.co/datasets/HuggingFaceH4/no_robots)
-- [UltraFeedback binarized dataset](https://huggingface.co/datasets/HuggingFaceH4/ultrafeedback_binarized)
+- [Qwen2.5-7B](https://huggingface.co/Qwen/Qwen2.5-7B)
+- [HuggingFaceH4/no_robots](https://huggingface.co/datasets/HuggingFaceH4/no_robots)
+- [HuggingFaceH4/ultrafeedback_binarized](https://huggingface.co/datasets/HuggingFaceH4/ultrafeedback_binarized)
+- [GPTQModel](https://github.com/ModelCloud/GPTQModel), [LLM Compressor](https://docs.vllm.ai/projects/llm-compressor/), [vLLM](https://docs.vllm.ai/)
